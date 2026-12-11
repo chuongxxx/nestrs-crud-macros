@@ -1,0 +1,16 @@
+[package]
+name = "nestrs-crud-macros"
+version = "0.1.0"
+edition = "2024"
+description = "Decorator-style macros for nestrs-crud."
+repository = "https://github.com/nestrust/nestrs-crud-macros"
+license = "MIT"
+exclude = ["target/", "target-*/", "*-upstream/", "**/target/", "**/target-*/"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
