@@ -230,13 +230,13 @@ fn native_method_binding(method: &ImplItemFn) -> Result<Option<TokenStream2>> {
             "duplicate native override marker",
         ));
     }
-    if let Some(attr) = manual.first() {
-        if marked.is_empty() || !matches!(attr.meta, Meta::Path(_)) {
-            return Err(syn::Error::new_spanned(
-                attr,
-                "ManualOverride takes no arguments and requires Override",
-            ));
-        }
+    if let Some(attr) = manual.first()
+        && (marked.is_empty() || !matches!(attr.meta, Meta::Path(_)))
+    {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "ManualOverride takes no arguments and requires Override",
+        ));
     }
     let Some(override_attr) = marked.first() else {
         return Ok(None);
