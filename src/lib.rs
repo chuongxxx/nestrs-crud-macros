@@ -3,10 +3,10 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::parse::{Nothing, Parse, ParseStream};
+use syn::parse::{Parse, ParseStream};
 use syn::{
-    Attribute, FnArg, ImplItem, ItemImpl, ItemStruct, Lit, LitInt, LitStr, Meta, Result, Token,
-    Type, parse_macro_input,
+    Attribute, FnArg, ImplItem, ImplItemFn, ItemImpl, ItemStruct, Lit, LitInt, LitStr, Meta,
+    Result, Token, Type, parse_macro_input, parse_quote,
 };
 
 #[proc_macro_attribute]
@@ -90,8 +90,13 @@ pub fn CrudAuth(args: TokenStream, input: TokenStream) -> TokenStream {
 
 #[proc_macro_attribute]
 pub fn CrudRoutes(args: TokenStream, input: TokenStream) -> TokenStream {
-    parse_macro_input!(args as Nothing);
+    let native = parse_macro_input!(args as CrudRoutesArgs).native;
     let mut item = parse_macro_input!(input as ItemImpl);
+    if native && item.trait_.is_some() {
+        return syn::Error::new_spanned(&item, "native CrudRoutes requires an inherent impl")
+            .to_compile_error()
+            .into();
+    }
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
     let owner_ty = match item.self_ty.as_ref() {
         Type::Path(path) => path,
@@ -106,6 +111,7 @@ pub fn CrudRoutes(args: TokenStream, input: TokenStream) -> TokenStream {
     };
 
     let mut registrations = Vec::new();
+    let mut native_bindings = Vec::new();
     for impl_item in item.items.iter_mut() {
         let ImplItem::Fn(method) = impl_item else {
             continue;
@@ -117,8 +123,18 @@ pub fn CrudRoutes(args: TokenStream, input: TokenStream) -> TokenStream {
             .filter(|attr| attr.path().is_ident("cfg"))
             .cloned()
             .collect::<Vec<_>>();
+        if native {
+            match native_method_binding(method) {
+                Ok(Some(binding)) => native_bindings.push(quote! { #(#guards)* { #binding } }),
+                Ok(None) => {}
+                Err(err) => return err.to_compile_error().into(),
+            }
+        }
         let mut retained = Vec::new();
         for attr in method.attrs.drain(..) {
+            if native && attr_name(&attr).as_deref() == Some("ManualOverride") {
+                continue;
+            }
             match crud_method_attr(&attr, &method_name) {
                 Ok(Some(expr)) => registrations.push(quote! { #(#guards)* { #expr } }),
                 Ok(None) => retained.push(attr),
@@ -136,8 +152,30 @@ pub fn CrudRoutes(args: TokenStream, input: TokenStream) -> TokenStream {
         }
     }
 
+    let native_impl = native.then(|| {
+        let mut generics = item.generics.clone();
+        generics.make_where_clause().predicates.push(parse_quote!(
+            #owner_ty: ::std::marker::Send + ::std::marker::Sync + 'static
+        ));
+        let (native_generics, _, native_where) = generics.split_for_impl();
+        quote! {
+            impl #native_generics ::crud::NativeCrudController for #owner_ty #native_where {
+                fn register_native_crud_routes() {
+                    Self::register_crud_routes_metadata();
+                }
+
+                fn bind_native_crud_override(
+                    self: ::std::sync::Arc<Self>, handler: &str
+                ) -> ::std::option::Option<::crud::NativeCrudOverride> {
+                    #(#native_bindings)*
+                    None
+                }
+            }
+        }
+    });
     quote! {
         #item
+        #native_impl
 
         impl #impl_generics #owner_ty #where_clause {
             pub fn register_crud_routes_metadata() {
@@ -147,6 +185,166 @@ pub fn CrudRoutes(args: TokenStream, input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+#[derive(Default)]
+struct CrudRoutesArgs {
+    native: bool,
+}
+
+impl Parse for CrudRoutesArgs {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        if input.is_empty() {
+            return Ok(Self::default());
+        }
+        let mode: syn::Ident = input.parse()?;
+        if mode != "native" {
+            return Err(syn::Error::new_spanned(
+                mode,
+                "only CrudRoutes(native) is supported",
+            ));
+        }
+        Ok(Self { native: true })
+    }
+}
+
+fn native_method_binding(method: &ImplItemFn) -> Result<Option<TokenStream2>> {
+    let marked: Vec<_> = method
+        .attrs
+        .iter()
+        .filter(|attr| {
+            matches!(
+                attr_name(attr).as_deref(),
+                Some("Override" | "override_route")
+            )
+        })
+        .collect();
+    let manual: Vec<_> = method
+        .attrs
+        .iter()
+        .filter(|attr| attr_name(attr).as_deref() == Some("ManualOverride"))
+        .collect();
+    if marked.len() > 1 || manual.len() > 1 {
+        return Err(syn::Error::new_spanned(
+            &method.sig,
+            "duplicate native override marker",
+        ));
+    }
+    if let Some(attr) = manual.first() {
+        if marked.is_empty() || !matches!(attr.meta, Meta::Path(_)) {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "ManualOverride takes no arguments and requires Override",
+            ));
+        }
+    }
+    let Some(override_attr) = marked.first() else {
+        return Ok(None);
+    };
+    let method_ident = &method.sig.ident;
+    let handler = method_ident.to_string();
+    if optional_arg::<LitStr>(override_attr)?.is_none() && !has_implicit_native_route(&handler) {
+        return Err(syn::Error::new_spanned(
+            method_ident,
+            "cannot infer this native override route; use Override(\"getOneBase\") or another explicit base name",
+        ));
+    }
+    if !manual.is_empty() {
+        return Ok(None);
+    }
+    if method.sig.asyncness.is_none()
+        || !method.sig.generics.params.is_empty()
+        || !method.sig.receiver().is_some_and(|r| {
+            r.reference.is_some() && r.mutability.is_none() && r.colon_token.is_none()
+        })
+    {
+        return Err(syn::Error::new_spanned(
+            &method.sig,
+            "native auto-bound overrides require async fn with &self and no method generics; use ManualOverride otherwise",
+        ));
+    }
+    if let Some(attr) = method.attrs.iter().find(|attr| {
+        matches!(
+            attr_name(attr).as_deref(),
+            Some("ParsedRequest" | "parsed_request" | "ParsedBody" | "parsed_body"),
+        )
+    }) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "native auto-binding needs ParsedRequest and ParsedBody directly on parameters",
+        ));
+    }
+    let mut arguments = Vec::new();
+    for parameter in method.sig.inputs.iter().filter_map(|arg| match arg {
+        FnArg::Typed(arg) => Some(arg),
+        FnArg::Receiver(_) => None,
+    }) {
+        let decorations: Vec<_> = parameter
+            .attrs
+            .iter()
+            .filter_map(attr_name)
+            .filter(|attr| {
+                matches!(
+                    attr.as_str(),
+                    "ParsedRequest" | "parsed_request" | "ParsedBody" | "parsed_body"
+                )
+            })
+            .collect();
+        let argument = match decorations.as_slice() {
+            [one] if matches!(one.as_str(), "ParsedRequest" | "parsed_request") => {
+                quote! { ::std::convert::Into::into(request) }
+            }
+            [_] => quote! {
+                ::crud::native_crud_json::from_value(body)
+                    .map_err(|_| ::crud::create_crud_bad_request_exception())?
+            },
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    parameter,
+                    "each native override argument needs one ParsedRequest or ParsedBody marker; store services on the controller or use ManualOverride",
+                ));
+            }
+        };
+        arguments.push(argument);
+    }
+
+    Ok(Some(quote! {
+        if handler == #handler {
+            let callback: ::crud::NativeCrudOverride = ::std::sync::Arc::new(move |request, body| {
+                let controller = ::std::sync::Arc::clone(&self);
+                ::std::boxed::Box::pin(async move {
+                    let data = controller.#method_ident(#(#arguments),*).await?;
+                    ::crud::native_crud_json::to_value(data)
+                        .map_err(|_| ::crud::native_crud_response_error())
+                })
+            });
+            return Some(callback);
+        }
+    }))
+}
+
+fn has_implicit_native_route(handler: &str) -> bool {
+    let mut segments = handler.split('_');
+    let mut inferred = segments.next().unwrap_or_default().to_owned();
+    for segment in segments {
+        let mut chars = segment.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        inferred.extend(first.to_uppercase());
+        inferred.extend(chars);
+    }
+    matches!(
+        inferred.strip_suffix("Base").unwrap_or(&inferred),
+        "getMany"
+            | "getOne"
+            | "createOne"
+            | "createMany"
+            | "updateOne"
+            | "replaceOne"
+            | "deleteOne"
+            | "recoverOne"
+    )
 }
 
 fn crud_parameter_attrs(
@@ -430,6 +628,38 @@ fn attr_name(attr: &Attribute) -> Option<String> {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn native_bindings_accept_typed_arguments_and_manual_escape_hatch() {
+        let typed: ImplItemFn = parse_quote! {
+            #[Override("createOneBase")]
+            async fn create(&self, #[ParsedRequest] request: Request, #[ParsedBody] body: Create) -> Result<Value, Error> { todo!() }
+        };
+        let tokens = native_method_binding(&typed).unwrap().unwrap().to_string();
+        assert!(tokens.contains("from_value"));
+        assert!(tokens.contains("Into :: into"));
+        let manual: ImplItemFn = parse_quote! {
+            #[Override("getOneBase")]
+            #[ManualOverride]
+            fn custom(&self, extra: Custom) { todo!() }
+        };
+        assert!(native_method_binding(&manual).unwrap().is_none());
+    }
+
+    #[test]
+    fn native_bindings_reject_implicit_typos_and_unbound_parameters() {
+        for method in [
+            parse_quote! { #[Override] async fn typo(&self) { } },
+            parse_quote! { #[Override] async fn get_one(&self, input: Value) { } },
+            parse_quote! { #[Override] fn get_one(&self) { } },
+            parse_quote! { #[Override] #[ParsedRequest(0)] async fn get_one(&self, input: Value) { } },
+            parse_quote! { #[ManualOverride] fn unmarked(&self) { } },
+        ] {
+            assert!(native_method_binding(&method).is_err());
+        }
+        assert!(has_implicit_native_route("get_one"));
+        assert!(has_implicit_native_route("getOneBase"));
+    }
     use super::*;
     use syn::{parse_quote, parse_str};
 
