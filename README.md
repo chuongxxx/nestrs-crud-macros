@@ -55,3 +55,35 @@ The release workflow runs the same checks as pull requests. On the upstream
 yanked versions. For a new version it also verifies `cargo publish --locked
 --dry-run`. Configure crates.io Trusted Publishing for this repository,
 `release.yml`, and the GitHub environment `crates-io`. No long-lived token is required.
+
+## Native typed overrides
+
+With the matching version of `nestrs-crud` and its `native-http` feature,
+opt in with `#[CrudRoutes(native)]`:
+
+```rust,ignore
+#[CrudRoutes(native)]
+impl UserController {
+    #[Override("createOneBase")]
+    async fn create(
+        &self,
+        #[ParsedRequest] request: crud_seaorm::CrudRequest,
+        #[ParsedBody] body: CreateUserDto,
+    ) -> Result<UserDto, crud::CrudHttpException> {
+        self.service.create(request, body).await
+    }
+}
+```
+
+Call `CrudRoutesFactory::native_routes_for(options, Arc::new(controller),
+base_executor, trusted_context)` once. The generated binder converts the
+prepared request, deserializes the body using serde, and invokes the method with
+the existing native route's verb, path and response status. Controller state
+comes from application construction/DI; arbitrary method input injection
+is not inferred.
+
+A native auto-bound override takes `async fn` with `&self`, no method
+generics, and directly annotated parameters. Methods using custom inputs may
+keep their `#[Override]` and opt out with `#[ManualOverride]`; bind them with
+`native_routes_for_with_fallback`. Existing `#[CrudRoutes]` without `native`
+retains metadata-only behavior, including method-level index annotations.
