@@ -5,8 +5,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::parse::{Nothing, Parse, ParseStream};
 use syn::{
-    Attribute, ImplItem, ItemImpl, ItemStruct, Lit, LitInt, LitStr, Meta, Result, Token, Type,
-    parse_macro_input,
+    Attribute, FnArg, ImplItem, ItemImpl, ItemStruct, Lit, LitInt, LitStr, Meta, Result, Token,
+    Type, parse_macro_input,
 };
 
 #[proc_macro_attribute]
@@ -126,6 +126,14 @@ pub fn CrudRoutes(args: TokenStream, input: TokenStream) -> TokenStream {
             }
         }
         method.attrs = retained;
+        match crud_parameter_attrs(&mut method.sig.inputs, &method_name) {
+            Ok(expressions) => registrations.extend(
+                expressions
+                    .into_iter()
+                    .map(|expr| quote! { #(#guards)* { #expr } }),
+            ),
+            Err(err) => return err.to_compile_error().into(),
+        }
     }
 
     quote! {
@@ -139,6 +147,68 @@ pub fn CrudRoutes(args: TokenStream, input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+fn crud_parameter_attrs(
+    inputs: &mut syn::punctuated::Punctuated<FnArg, Token![,]>,
+    method_name: &str,
+) -> Result<Vec<TokenStream2>> {
+    let mut registrations = Vec::new();
+    let mut has_parsed_body = false;
+    let mut has_parsed_request = false;
+    for (index, arg) in inputs
+        .iter_mut()
+        .filter_map(|arg| match arg {
+            FnArg::Typed(arg) => Some(arg),
+            FnArg::Receiver(_) => None,
+        })
+        .enumerate()
+    {
+        let mut retained = Vec::new();
+        for attr in arg.attrs.drain(..) {
+            let (registered, decorator, expression) = match attr_name(&attr).as_deref() {
+                Some("ParsedRequest" | "parsed_request") => (
+                    &mut has_parsed_request,
+                    "ParsedRequest",
+                    parsed_request_registration(method_name, index),
+                ),
+                Some("ParsedBody" | "parsed_body") => (
+                    &mut has_parsed_body,
+                    "ParsedBody",
+                    quote!(::crud::parsed_body(target, #method_name, #index);),
+                ),
+                _ => {
+                    retained.push(attr);
+                    continue;
+                }
+            };
+            if !matches!(&attr.meta, Meta::Path(_))
+                && !matches!(&attr.meta, Meta::List(list) if list.tokens.is_empty())
+            {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    format!("{decorator} on a parameter takes no arguments"),
+                ));
+            }
+            if *registered {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    format!("only one {decorator} parameter is supported per handler"),
+                ));
+            }
+            *registered = true;
+            registrations.push(expression);
+        }
+        arg.attrs = retained;
+    }
+    Ok(registrations)
+}
+
+fn parsed_request_registration(method_name: &str, index: usize) -> TokenStream2 {
+    quote! {
+        let args = ::crud::R::set_parsed_request_arg(#index);
+        ::crud::R::set_route_args(args, target, #method_name);
+    }
 }
 
 fn crud_method_attr(attr: &Attribute, method_name: &str) -> Result<Option<TokenStream2>> {
@@ -173,10 +243,7 @@ fn crud_method_attr(attr: &Attribute, method_name: &str) -> Result<Option<TokenS
         }
         "ParsedRequest" | "parsed_request" => {
             let index = decorator_index(attr)?;
-            quote! {
-                let args = ::crud::R::set_parsed_request_arg(#index);
-                ::crud::R::set_route_args(args, target, #handler);
-            }
+            parsed_request_registration(&handler, index)
         }
         "FeatureAction" | "feature_action" => {
             let action = optional_arg::<LitStr>(attr)?
@@ -413,6 +480,32 @@ mod tests {
                 quote!(#attr)
             );
         }
+    }
+
+    #[test]
+    fn parameter_decorators_infer_indices_without_self() {
+        let mut signature: syn::Signature = parse_quote!(
+            async fn updateOne(&self, #[ParsedRequest()] request: Request, #[ParsedBody] dto: Dto)
+        );
+        let regs = crud_parameter_attrs(&mut signature.inputs, "updateOne").unwrap();
+        assert_eq!(regs.len(), 2);
+        assert!(
+            regs[0]
+                .to_string()
+                .contains("set_parsed_request_arg (0usize)")
+        );
+        assert!(regs[1].to_string().contains("\"updateOne\" , 1usize"));
+        assert!(!quote!(#signature).to_string().contains("Parsed"));
+    }
+
+    #[test]
+    fn parameter_decorators_reject_explicit_indices_and_duplicates() {
+        let mut invalid: syn::Signature = parse_quote!(fn update(#[ParsedBody(1)] dto: Dto));
+        assert!(crud_parameter_attrs(&mut invalid.inputs, "update").is_err());
+        let mut duplicate: syn::Signature = parse_quote!(
+            fn update(#[ParsedRequest] req: Request, #[parsed_request] dup: Request)
+        );
+        assert!(crud_parameter_attrs(&mut duplicate.inputs, "update").is_err());
     }
 
     #[test]

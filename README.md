@@ -34,3 +34,16 @@ decorators register against its fully qualified Rust type name. Set
 `ParsedRequest` and `ParsedBody` take one nonnegative index (default: 0).
 `Override` takes an optional base route name such as `"getOneBase"`. Omit it
 to let the runtime infer the base route from the method name.
+
+For NestJS-style parameter placement, omit indices and annotate the parameters
+directly. The macro computes zero-based indices without counting `self`:
+
+```rust
+#[CrudRoutes]
+impl UsersController {
+    #[Override("updateOneBase")]
+    async fn update_one(&self, #[ParsedRequest] request: CrudRequest, #[ParsedBody] dto: UpdateUserDto) {
+        // Update using the prepared request and typed body supplied by your handler.
+    }
+}
+```
