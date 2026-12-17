@@ -16,11 +16,52 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
     let ty = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let target = options.target.unwrap_or_else(|| ty.to_string());
+    let service_binding = match options.service {
+        Some(service) => {
+            let model = match &options.model {
+                Some(ModelArg::Type(model)) => model,
+                _ => return syn::Error::new_spanned(ty, "service binding requires a typed model")
+                    .to_compile_error().into(),
+            };
+            if !matches!(&item.fields, syn::Fields::Named(fields) if fields.named.iter().any(|field| field.ident.as_ref().is_some_and(|ident| ident == "service"))) {
+                return syn::Error::new_spanned(ty, "service binding requires a named service field")
+                    .to_compile_error().into();
+            }
+            let default_routes = (!options.native_overrides).then(|| quote! {
+                impl #impl_generics ::crud::NativeCrudController for #ty #ty_generics #where_clause {
+                    fn register_native_crud_routes() {}
+                    fn bind_native_crud_override(self: ::std::sync::Arc<Self>, _: &str)
+                        -> Option<::crud::NativeCrudOverride> { None }
+                }
+            });
+            quote! {
+                impl #impl_generics ::crud::CrudController<#model> for #ty #ty_generics #where_clause {
+                    type Service = #service;
+                    fn service(&self) -> &Self::Service { &self.service }
+                }
+                #default_routes
+                impl #impl_generics #ty #ty_generics #where_clause {
+                    pub fn crud_resource() -> ::crud::NativeCrudResource<Self, ::crud::NativeCrudServiceExecutor<Self>> {
+                        ::crud::native_crud_service_resource::<Self, #model>(Self::crud_options)
+                    }
+                }
+            }
+        }
+        None if options.native_overrides => {
+            return syn::Error::new_spanned(ty, "native_overrides requires service binding")
+                .to_compile_error().into();
+        }
+        None => quote!(),
+    };
     let model = match options.model {
         Some(ModelArg::Type(model)) => quote!(::std::any::type_name::<#model>()),
         Some(ModelArg::Name(model)) => quote!(#model),
         None => quote!(::std::any::type_name::<Self>()),
     };
+    let params = options.params.map(|value| quote!(options.params = #value;));
+    let routes = options.routes.map(|value| quote!(options.routes = #value;));
+    let query = options.query.map(|value| quote!(options.query = #value;));
+    let auth = options.auth.map(|value| quote!(merged.auth = #value;));
     let validation = options
         .validation
         .map(|value| quote!(options.validation = Some(#value);));
@@ -39,16 +80,23 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
 
     quote! {
         #item
+        #service_binding
 
         impl #impl_generics #ty #ty_generics #where_clause {
             pub fn crud_options() -> ::crud::MergedCrudOptions {
                 let mut options = ::crud::CrudOptions::new(::crud::ModelOptions::new(#model));
+                #params
+                #routes
+                #query
                 #validation
                 #limit
                 #max_limit
                 #always_paginate
                 #soft_delete
-                options.into()
+                #[allow(unused_mut)]
+                let mut merged: ::crud::MergedCrudOptions = options.into();
+                #auth
+                merged
             }
 
             pub fn register_crud_metadata() {
@@ -515,6 +563,12 @@ struct CrudOptionsArgs {
     max_limit: Option<usize>,
     always_paginate: Option<bool>,
     soft_delete: Option<bool>,
+    params: Option<syn::Expr>,
+    routes: Option<syn::Expr>,
+    query: Option<syn::Expr>,
+    auth: Option<syn::Expr>,
+    service: Option<Type>,
+    native_overrides: bool,
 }
 
 enum ModelArg {
@@ -530,6 +584,12 @@ impl Parse for CrudOptionsArgs {
             input.parse::<Token![=]>()?;
             match ident.to_string().as_str() {
                 "model" => options.model = Some(parse_model_arg(input)?),
+                "service" => options.service = Some(input.parse()?),
+                "native_overrides" => options.native_overrides = parse_bool(input)?,
+                "params" => options.params = Some(input.parse()?),
+                "routes" => options.routes = Some(input.parse()?),
+                "query" => options.query = Some(input.parse()?),
+                "auth" => options.auth = Some(input.parse()?),
                 "target" => options.target = Some(parse_string(input)?),
                 "validation" => options.validation = Some(parse_bool(input)?),
                 "limit" => options.limit = Some(parse_usize(input)?),
@@ -662,6 +722,33 @@ mod tests {
     }
     use super::*;
     use syn::{parse_quote, parse_str};
+
+    #[test]
+    fn declarative_crud_options_accept_typed_nested_params_and_routes() {
+        let options = parse_str::<CrudOptionsArgs>(r#"
+            model = Item,
+            service = ItemService,
+            native_overrides = true,
+            params = [("companyId".into(), ParamOption::default()),
+                      ("id".into(), ParamOption::primary_number("id"))]
+                     .into_iter().collect(),
+            routes = RoutesOptions {
+                only: vec![BaseRouteName::GetManyBase, BaseRouteName::CreateOneBase],
+                ..Default::default()
+            },
+            query = QueryOptions::default(),
+            auth = AuthOptions::default(),
+            maxLimit = 50,
+        "#).unwrap();
+        assert!(options.service.is_some());
+        assert!(options.native_overrides);
+        assert!(options.params.is_some());
+        assert!(options.routes.is_some());
+        assert!(options.query.is_some());
+        assert!(options.auth.is_some());
+        assert_eq!(options.max_limit, Some(50));
+        assert!(parse_str::<CrudOptionsArgs>("params = ,").is_err());
+    }
 
     #[test]
     fn defaults_and_argument_aliases_still_work() {
