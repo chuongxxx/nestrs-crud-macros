@@ -16,6 +16,43 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
     let ty = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let target = options.target.unwrap_or_else(|| ty.to_string());
+    let service_binding = match options.service {
+        Some(service) => {
+            let model = match &options.model {
+                Some(ModelArg::Type(model)) => model,
+                _ => return syn::Error::new_spanned(ty, "service binding requires a typed model")
+                    .to_compile_error().into(),
+            };
+            if !matches!(&item.fields, syn::Fields::Named(fields) if fields.named.iter().any(|field| field.ident.as_ref().is_some_and(|ident| ident == "service"))) {
+                return syn::Error::new_spanned(ty, "service binding requires a named service field")
+                    .to_compile_error().into();
+            }
+            let default_routes = (!options.native_overrides).then(|| quote! {
+                impl #impl_generics ::crud::NativeCrudController for #ty #ty_generics #where_clause {
+                    fn register_native_crud_routes() {}
+                    fn bind_native_crud_override(self: ::std::sync::Arc<Self>, _: &str)
+                        -> Option<::crud::NativeCrudOverride> { None }
+                }
+            });
+            quote! {
+                impl #impl_generics ::crud::CrudController<#model> for #ty #ty_generics #where_clause {
+                    type Service = #service;
+                    fn service(&self) -> &Self::Service { &self.service }
+                }
+                #default_routes
+                impl #impl_generics #ty #ty_generics #where_clause {
+                    pub fn crud_resource() -> ::crud::NativeCrudResource<Self, ::crud::NativeCrudServiceExecutor<Self>> {
+                        ::crud::native_crud_service_resource::<Self, #model>(Self::crud_options)
+                    }
+                }
+            }
+        }
+        None if options.native_overrides => {
+            return syn::Error::new_spanned(ty, "native_overrides requires service binding")
+                .to_compile_error().into();
+        }
+        None => quote!(),
+    };
     let model = match options.model {
         Some(ModelArg::Type(model)) => quote!(::std::any::type_name::<#model>()),
         Some(ModelArg::Name(model)) => quote!(#model),
@@ -43,6 +80,7 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
 
     quote! {
         #item
+        #service_binding
 
         impl #impl_generics #ty #ty_generics #where_clause {
             pub fn crud_options() -> ::crud::MergedCrudOptions {
@@ -529,6 +567,8 @@ struct CrudOptionsArgs {
     routes: Option<syn::Expr>,
     query: Option<syn::Expr>,
     auth: Option<syn::Expr>,
+    service: Option<Type>,
+    native_overrides: bool,
 }
 
 enum ModelArg {
@@ -544,6 +584,8 @@ impl Parse for CrudOptionsArgs {
             input.parse::<Token![=]>()?;
             match ident.to_string().as_str() {
                 "model" => options.model = Some(parse_model_arg(input)?),
+                "service" => options.service = Some(input.parse()?),
+                "native_overrides" => options.native_overrides = parse_bool(input)?,
                 "params" => options.params = Some(input.parse()?),
                 "routes" => options.routes = Some(input.parse()?),
                 "query" => options.query = Some(input.parse()?),
@@ -685,6 +727,8 @@ mod tests {
     fn declarative_crud_options_accept_typed_nested_params_and_routes() {
         let options = parse_str::<CrudOptionsArgs>(r#"
             model = Item,
+            service = ItemService,
+            native_overrides = true,
             params = [("companyId".into(), ParamOption::default()),
                       ("id".into(), ParamOption::primary_number("id"))]
                      .into_iter().collect(),
@@ -696,6 +740,8 @@ mod tests {
             auth = AuthOptions::default(),
             maxLimit = 50,
         "#).unwrap();
+        assert!(options.service.is_some());
+        assert!(options.native_overrides);
         assert!(options.params.is_some());
         assert!(options.routes.is_some());
         assert!(options.query.is_some());
