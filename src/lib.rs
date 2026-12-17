@@ -21,6 +21,10 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
         Some(ModelArg::Name(model)) => quote!(#model),
         None => quote!(::std::any::type_name::<Self>()),
     };
+    let params = options.params.map(|value| quote!(options.params = #value;));
+    let routes = options.routes.map(|value| quote!(options.routes = #value;));
+    let query = options.query.map(|value| quote!(options.query = #value;));
+    let auth = options.auth.map(|value| quote!(merged.auth = #value;));
     let validation = options
         .validation
         .map(|value| quote!(options.validation = Some(#value);));
@@ -43,12 +47,18 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
         impl #impl_generics #ty #ty_generics #where_clause {
             pub fn crud_options() -> ::crud::MergedCrudOptions {
                 let mut options = ::crud::CrudOptions::new(::crud::ModelOptions::new(#model));
+                #params
+                #routes
+                #query
                 #validation
                 #limit
                 #max_limit
                 #always_paginate
                 #soft_delete
-                options.into()
+                #[allow(unused_mut)]
+                let mut merged: ::crud::MergedCrudOptions = options.into();
+                #auth
+                merged
             }
 
             pub fn register_crud_metadata() {
@@ -515,6 +525,10 @@ struct CrudOptionsArgs {
     max_limit: Option<usize>,
     always_paginate: Option<bool>,
     soft_delete: Option<bool>,
+    params: Option<syn::Expr>,
+    routes: Option<syn::Expr>,
+    query: Option<syn::Expr>,
+    auth: Option<syn::Expr>,
 }
 
 enum ModelArg {
@@ -530,6 +544,10 @@ impl Parse for CrudOptionsArgs {
             input.parse::<Token![=]>()?;
             match ident.to_string().as_str() {
                 "model" => options.model = Some(parse_model_arg(input)?),
+                "params" => options.params = Some(input.parse()?),
+                "routes" => options.routes = Some(input.parse()?),
+                "query" => options.query = Some(input.parse()?),
+                "auth" => options.auth = Some(input.parse()?),
                 "target" => options.target = Some(parse_string(input)?),
                 "validation" => options.validation = Some(parse_bool(input)?),
                 "limit" => options.limit = Some(parse_usize(input)?),
@@ -662,6 +680,29 @@ mod tests {
     }
     use super::*;
     use syn::{parse_quote, parse_str};
+
+    #[test]
+    fn declarative_crud_options_accept_typed_nested_params_and_routes() {
+        let options = parse_str::<CrudOptionsArgs>(r#"
+            model = Item,
+            params = [("companyId".into(), ParamOption::default()),
+                      ("id".into(), ParamOption::primary_number("id"))]
+                     .into_iter().collect(),
+            routes = RoutesOptions {
+                only: vec![BaseRouteName::GetManyBase, BaseRouteName::CreateOneBase],
+                ..Default::default()
+            },
+            query = QueryOptions::default(),
+            auth = AuthOptions::default(),
+            maxLimit = 50,
+        "#).unwrap();
+        assert!(options.params.is_some());
+        assert!(options.routes.is_some());
+        assert!(options.query.is_some());
+        assert!(options.auth.is_some());
+        assert_eq!(options.max_limit, Some(50));
+        assert!(parse_str::<CrudOptionsArgs>("params = ,").is_err());
+    }
 
     #[test]
     fn defaults_and_argument_aliases_still_work() {
