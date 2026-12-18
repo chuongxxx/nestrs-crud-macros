@@ -28,6 +28,13 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
                 return syn::Error::new_spanned(ty, "service binding requires a named service field")
                     .to_compile_error().into();
             }
+            let (executor, factory) = if options.http {
+                (quote!(::crud::NativeCrudServiceExecutor<Self, ::nest_core::HttpError>),
+                 quote!(::crud::native_http_crud_service_resource))
+            } else {
+                (quote!(::crud::NativeCrudServiceExecutor<Self>),
+                 quote!(::crud::native_crud_service_resource))
+            };
             let default_routes = (!options.native_overrides).then(|| quote! {
                 impl #impl_generics ::crud::NativeCrudController for #ty #ty_generics #where_clause {
                     fn register_native_crud_routes() {}
@@ -42,14 +49,14 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
                 }
                 #default_routes
                 impl #impl_generics #ty #ty_generics #where_clause {
-                    pub fn crud_resource() -> ::crud::NativeCrudResource<Self, ::crud::NativeCrudServiceExecutor<Self>> {
-                        ::crud::native_crud_service_resource::<Self, #model>(Self::crud_options)
+                    pub fn crud_resource() -> ::crud::NativeCrudResource<Self, #executor> {
+                         #factory::<Self, #model>(Self::crud_options)
                     }
                 }
             }
         }
-        None if options.native_overrides => {
-            return syn::Error::new_spanned(ty, "native_overrides requires service binding")
+        None if options.http || options.native_overrides => {
+            return syn::Error::new_spanned(ty, "http and native_overrides require a service binding")
                 .to_compile_error().into();
         }
         None => quote!(),
@@ -574,6 +581,7 @@ struct CrudOptionsArgs {
     auth: Option<syn::Expr>,
     service: Option<Type>,
     native_overrides: bool,
+    http: bool,
 }
 
 // Use Rust types so a misspelled DTO fails at the controller declaration.
@@ -635,6 +643,137 @@ enum ModelArg {
     Name(String),
 }
 
+fn object_syntax(input: ParseStream<'_>) -> Result<bool> {
+    if !input.peek(syn::token::Brace) {
+        return Ok(false);
+    }
+    let fork = input.fork();
+    let body;
+    syn::braced!(body in fork);
+    Ok(body.is_empty() || (body.peek(syn::Ident) && body.peek2(Token![:]) && !body.peek2(Token![::])))
+}
+
+fn property(input: ParseStream<'_>, seen: &mut Vec<String>) -> Result<syn::Ident> {
+    use syn::ext::IdentExt;
+    let key = input.call(syn::Ident::parse_any)?;
+    if seen.contains(&key.to_string()) {
+        return Err(syn::Error::new_spanned(key, "duplicate CRUD option"));
+    }
+    seen.push(key.to_string());
+    input.parse::<Token![:]>()?;
+    Ok(key)
+}
+
+fn parse_routes(input: ParseStream<'_>) -> Result<syn::Expr> {
+    if !object_syntax(input)? {
+        return input.parse();
+    }
+    let body;
+    syn::braced!(body in input);
+    let mut seen = Vec::new();
+    let mut values = Vec::new();
+    while !body.is_empty() {
+        let key = property(&body, &mut seen)?;
+        match key.to_string().as_str() {
+            "only" | "exclude" => {
+                let items;
+                syn::bracketed!(items in body);
+                let mut actions = Vec::new();
+                while !items.is_empty() {
+                    let item: LitStr = items.parse()?;
+                    let variant = match item.value().as_str() {
+                        "getManyBase" => quote!(GetManyBase),
+                        "getOneBase" => quote!(GetOneBase),
+                        "createOneBase" => quote!(CreateOneBase),
+                        "createManyBase" => quote!(CreateManyBase),
+                        "updateOneBase" => quote!(UpdateOneBase),
+                        "replaceOneBase" => quote!(ReplaceOneBase),
+                        "deleteOneBase" => quote!(DeleteOneBase),
+                        "recoverOneBase" => quote!(RecoverOneBase),
+                        _ => return Err(syn::Error::new_spanned(item, "unknown CRUD route")),
+                    };
+                    actions.push(quote!(::crud::BaseRouteName::#variant));
+                    eat_comma(&items)?;
+                }
+                values.push(quote!(routes.#key = vec![#(#actions),*];));
+            }
+            "deleteOneBase" | "recoverOneBase" => {
+                let attrs;
+                syn::braced!(attrs in body);
+                let field = property(&attrs, &mut Vec::new())?;
+                let value = parse_bool(&attrs)?;
+                eat_comma(&attrs)?;
+                if !attrs.is_empty() {
+                    return Err(attrs.error("unexpected route option"));
+                }
+                match (key.to_string().as_str(), field.to_string().as_str()) {
+                    ("deleteOneBase", "returnDeleted") =>
+                        values.push(quote!(routes.delete_one_base.return_deleted = #value;)),
+                    ("recoverOneBase", "returnRecovered") =>
+                        values.push(quote!(routes.recover_one_base.return_recovered = #value;)),
+                    _ => return Err(syn::Error::new_spanned(field, "unknown route option")),
+                }
+            }
+            _ => return Err(syn::Error::new_spanned(key, "unknown CRUD routes option")),
+        }
+        eat_comma(&body)?;
+    }
+    Ok(parse_quote!({
+        let mut routes = ::crud::RoutesOptions::default();
+        #(#values)*
+        routes
+    }))
+}
+
+fn parse_params(input: ParseStream<'_>) -> Result<syn::Expr> {
+    if !object_syntax(input)? {
+        return input.parse();
+    }
+    let body;
+    syn::braced!(body in input);
+    let mut seen = Vec::new();
+    let mut params = Vec::new();
+    while !body.is_empty() {
+        let name = property(&body, &mut seen)?.to_string();
+        let attrs;
+        syn::braced!(attrs in body);
+        let mut fields = Vec::new();
+        let mut keys = Vec::new();
+        while !attrs.is_empty() {
+            let key = property(&attrs, &mut keys)?;
+            match key.to_string().as_str() {
+                "type" => {
+                    let kind: LitStr = attrs.parse()?;
+                    let variant = match kind.value().as_str() {
+                        "uuid" => quote!(Uuid),
+                        "number" => quote!(Number),
+                        "string" => quote!(String),
+                        "boolean" => quote!(Boolean),
+                        "date" => quote!(Date),
+                        _ => return Err(syn::Error::new_spanned(kind, "unknown parameter type")),
+                    };
+                    fields.push(quote!(param_type: Some(::crud::ParamOptionType::#variant)));
+                }
+                "field" => {
+                    let value = parse_string(&attrs)?;
+                    fields.push(quote!(field: Some(#value.into())));
+                }
+                "primary" | "disabled" => {
+                    let value = parse_bool(&attrs)?;
+                    fields.push(quote!(#key: #value));
+                }
+                _ => return Err(syn::Error::new_spanned(key, "unknown parameter option")),
+            }
+            eat_comma(&attrs)?;
+        }
+        params.push(quote!((#name.into(), ::crud::ParamOption {
+            #(#fields,)* ..Default::default()
+        })));
+        eat_comma(&body)?;
+    }
+    Ok(parse_quote!(::crud::ParamsOptions::from([#(#params),*])))
+}
+
 impl Parse for CrudOptionsArgs {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut options = Self::default();
@@ -646,10 +785,11 @@ impl Parse for CrudOptionsArgs {
                 "serialize" => parse_models(input, &mut options.serialize, true)?,
                 "swagger" => options.swagger = parse_bool(input)?,
                 "model" => options.model = Some(parse_model_arg(input)?),
+                "http" => options.http = parse_bool(input)?,
                 "service" => options.service = Some(input.parse()?),
                 "native_overrides" => options.native_overrides = parse_bool(input)?,
-                "params" => options.params = Some(input.parse()?),
-                "routes" => options.routes = Some(input.parse()?),
+                "params" => options.params = Some(parse_params(input)?),
+                "routes" => options.routes = Some(parse_routes(input)?),
                 "query" => options.query = Some(input.parse()?),
                 "auth" => options.auth = Some(input.parse()?),
                 "target" => options.target = Some(parse_string(input)?),
@@ -905,4 +1045,22 @@ fn typed_models_are_checked_and_swagger_is_opt_in() {
     assert!(syn::parse_str::<CrudOptionsArgs>("serialize = { get: A, get: B }").is_err());
     let plain: CrudOptionsArgs = syn::parse_str("dto = {create: Input}").unwrap();
     assert_eq!(plain.model_bindings().len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn http_service_options_preserve_nested_route_and_param_settings() {
+    let parsed: CrudOptionsArgs = syn::parse_quote!(
+        model = ItemDto, service = Items, http = true,
+        routes = { only: ["getManyBase", "deleteOneBase"], deleteOneBase: { returnDeleted: true } },
+        params = { id: { field: "id", type: "uuid", primary: true } },
+    );
+    assert!(parsed.http);
+    let routes = parsed.routes.unwrap();
+    let params = parsed.params.unwrap();
+    assert!(quote!(#routes).to_string().contains("GetManyBase"));
+    assert!(quote!(#routes).to_string().contains("return_deleted = true"));
+    assert!(quote!(#params).to_string().contains("Uuid"));
+    assert!(syn::parse_str::<CrudOptionsArgs>(r#"routes = { only: ["remove"] }"#).is_err());
+    assert!(syn::parse_str::<CrudOptionsArgs>("params = { id: { primary: true, primary: false } }").is_err());
 }
