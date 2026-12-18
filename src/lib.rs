@@ -13,6 +13,7 @@ use syn::{
 pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as ItemStruct);
     let options = parse_macro_input!(args as CrudOptionsArgs);
+    let bindings = options.model_bindings();
     let ty = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let target = options.target.unwrap_or_else(|| ty.to_string());
@@ -96,6 +97,7 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
                 #[allow(unused_mut)]
                 let mut merged: ::crud::MergedCrudOptions = options.into();
                 #auth
+                #(#bindings)*
                 merged
             }
 
@@ -556,6 +558,9 @@ fn action_expr(action: &str) -> Option<TokenStream2> {
 
 #[derive(Default)]
 struct CrudOptionsArgs {
+    dto: Vec<(syn::Ident, Type)>,
+    serialize: Vec<(syn::Ident, Type)>,
+    swagger: bool,
     model: Option<ModelArg>,
     target: Option<String>,
     validation: Option<bool>,
@@ -571,6 +576,60 @@ struct CrudOptionsArgs {
     native_overrides: bool,
 }
 
+// Use Rust types so a misspelled DTO fails at the controller declaration.
+fn parse_models(
+    input: ParseStream<'_>,
+    models: &mut Vec<(syn::Ident, Type)>,
+    response: bool,
+) -> Result<()> {
+    let fields;
+    syn::braced!(fields in input);
+    while !fields.is_empty() {
+        let key: syn::Ident = fields.parse()?;
+        let name = key.to_string();
+        let field = match name.as_str() {
+            "create" | "update" | "replace" => key.clone(),
+            "get" | "delete" | "recover" if response => key.clone(),
+            "getMany" if response => parse_quote!(get_many),
+            "createMany" if response => parse_quote!(create_many),
+            _ => return Err(syn::Error::new_spanned(key, "invalid CRUD DTO action")),
+        };
+        if models.iter().any(|(prior, _)| *prior == field) {
+            return Err(syn::Error::new_spanned(key, "duplicate CRUD DTO action"));
+        }
+        fields.parse::<Token![:]>()?;
+        models.push((field, fields.parse()?));
+        eat_comma(&fields)?;
+    }
+    Ok(())
+}
+
+impl CrudOptionsArgs {
+    fn model_bindings(&self) -> Vec<TokenStream2> {
+        let mut bindings = Vec::new();
+        for (response, fields) in [(false, &self.dto), (true, &self.serialize)] {
+            for (field, ty) in fields {
+                let name = quote!(::std::any::type_name::<#ty>().to_owned());
+                bindings.push(if response {
+                    quote!(merged.serialize.#field = Some(::crud::SerializeTarget::Type(#name));)
+                } else {
+                    quote!(merged.dto.#field = Some(#name);)
+                });
+                if self.swagger {
+                    bindings.push(quote! {
+                        merged.openapi.insert(
+                            ::std::any::type_name::<#ty>(),
+                            || (<#ty as ::swagger::ApiSchema>::name().into_owned(),
+                                ::swagger::generateSchema::<#ty>()),
+                        );
+                    });
+                }
+            }
+        }
+        bindings
+    }
+}
+
 enum ModelArg {
     Type(Type),
     Name(String),
@@ -583,6 +642,9 @@ impl Parse for CrudOptionsArgs {
             let ident: syn::Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             match ident.to_string().as_str() {
+                "dto" => parse_models(input, &mut options.dto, false)?,
+                "serialize" => parse_models(input, &mut options.serialize, true)?,
+                "swagger" => options.swagger = parse_bool(input)?,
                 "model" => options.model = Some(parse_model_arg(input)?),
                 "service" => options.service = Some(input.parse()?),
                 "native_overrides" => options.native_overrides = parse_bool(input)?,
@@ -830,4 +892,17 @@ mod tests {
         assert!(parse_str::<CrudOptionsArgs>("limit = 1 max_limit = 2").is_err());
         assert!(parse_str::<CrudAuthArgs>(r#"target = "Example" property = "user""#).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn typed_models_are_checked_and_swagger_is_opt_in() {
+    let options: CrudOptionsArgs = syn::parse_str(
+        "dto = { create: Input, update: Patch }, serialize = { getMany: Page, get: Row }, swagger = true",
+    ).unwrap();
+    assert_eq!(options.model_bindings().len(), 8);
+    assert!(syn::parse_str::<CrudOptionsArgs>("dto = { get: Row }").is_err());
+    assert!(syn::parse_str::<CrudOptionsArgs>("serialize = { get: A, get: B }").is_err());
+    let plain: CrudOptionsArgs = syn::parse_str("dto = {create: Input}").unwrap();
+    assert_eq!(plain.model_bindings().len(), 1);
 }
