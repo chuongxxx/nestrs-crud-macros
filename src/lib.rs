@@ -9,6 +9,17 @@ use syn::{
     Result, Token, Type, parse_macro_input, parse_quote,
 };
 
+// Rust cannot coerce &Arc<dyn Trait> directly to &dyn Trait.
+// Keep the original borrowing behavior for concrete, possibly unwrapped fields.
+fn service_ref(service: &Type) -> TokenStream2 {
+    match service {
+        Type::TraitObject(_) => quote! { &*self.service },
+        Type::Paren(ty) => service_ref(&ty.elem),
+        Type::Group(ty) => service_ref(&ty.elem),
+        _ => quote! { &self.service },
+    }
+}
+
 #[proc_macro_attribute]
 pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as ItemStruct);
@@ -28,6 +39,7 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
                 return syn::Error::new_spanned(ty, "service binding requires a named service field")
                     .to_compile_error().into();
             }
+            let service_ref = service_ref(&service);
             let (executor, factory) = if options.http {
                 (quote!(::crud::NativeCrudServiceExecutor<Self, ::nest_core::HttpError>),
                  quote!(::crud::native_http_crud_service_resource))
@@ -45,7 +57,7 @@ pub fn Crud(args: TokenStream, input: TokenStream) -> TokenStream {
             quote! {
                 impl #impl_generics ::crud::CrudController<#model> for #ty #ty_generics #where_clause {
                     type Service = #service;
-                    fn service(&self) -> &Self::Service { &self.service }
+                    fn service(&self) -> &Self::Service { #service_ref }
                 }
                 #default_routes
                 impl #impl_generics #ty #ty_generics #where_clause {
@@ -1063,4 +1075,16 @@ fn http_service_options_preserve_nested_route_and_param_settings() {
     assert!(quote!(#params).to_string().contains("Uuid"));
     assert!(syn::parse_str::<CrudOptionsArgs>(r#"routes = { only: ["remove"] }"#).is_err());
     assert!(syn::parse_str::<CrudOptionsArgs>("params = { id: { primary: true, primary: false } }").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn service_fields_borrow_the_declared_contract() {
+    let options: CrudOptionsArgs = syn::parse_quote!(
+        model = Item, service = dyn NativeCrudService<HttpError>, http = true
+    );
+    let port = service_ref(&options.service.unwrap());
+    assert_eq!(port.to_string(), quote!(&*self.service).to_string());
+    let concrete = service_ref(&syn::parse_quote!(ItemsService));
+    assert_eq!(concrete.to_string(), quote!(&self.service).to_string());
 }
